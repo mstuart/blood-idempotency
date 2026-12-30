@@ -4,7 +4,16 @@ Use the `idempotency` namespace with Blood 0.0.27. The [guide](guide.md) shows h
 
 ## Limits
 
-A ledger holds 256 records by default, with a 30-tick lease and 3,600-tick replay lifetime. The hard maximum is 4,096 entries and 1 MiB per body. The configured body budget cannot exceed 64 MiB in total. Close every shared handle. The ledger lives in one process and loses state on restart.
+A ledger holds 256 records by default, with a 30-tick lease and 3,600-tick replay lifetime. The default reply limit is 65,536 bytes. Set `max_entries` from 1 to 4,096 and `max_body_bytes` from 0 to 1,048,576. Their product cannot exceed 64 MiB. Allow additional memory for metadata and copies of replies.
+
+| Input                       | Maximum UTF-8 bytes |
+| --------------------------- | ------------------- |
+| `scope`                     | 128                 |
+| `key`                       | 255                 |
+| `fingerprint`               | 512                 |
+| `content_type` when present | 256                 |
+
+Each string must be nonempty and free of control characters and leading or trailing ASCII spaces. Supply a valid media type because the ledger checks only its length and characters.
 
 ## Functions and methods
 
@@ -18,10 +27,14 @@ pub fn Ledger.abandon(ledger: Ledger, token: Reservation, now: u64) fails { Erro
 
 ### Ledger.begin
 
-Atomically inspect or reserve (scope, key). Supply a fingerprint of the logical operation. Repeated lookups never refresh a lease or a reply TTL.
+Atomically inspect or reserve `(scope, key)`. A different fingerprint returns `.Conflict` for both pending and completed entries. Repeated lookups never refresh a lease or a reply lifetime.
+
+Use a single nondecreasing clock for `begin`, `finish`, `abandon`, and `sweep` across all handles. The caller supplies `now` in the same units as `lease` and `ttl`.
 
 ```text
-pub fn Ledger.begin( ledger: Ledger, scope: str, key: str, fingerprint: str, now: u64, ) -> Decision fails { Error }
+pub fn Ledger.begin(
+    ledger: Ledger, scope: str, key: str, fingerprint: str, now: u64,
+) -> Decision fails { Error }
 ```
 
 ### Ledger.close
@@ -42,7 +55,7 @@ pub fn Ledger.finish(ledger: Ledger, token: Reservation, reply: Reply, now: u64)
 
 ### Ledger.len
 
-Number of entries at the latest observed time. Use sweep to advance time when no requests are arriving.
+Count entries at the latest observed time. Use `sweep` to advance time when no requests are arriving.
 
 ```text
 pub fn Ledger.len(ledger: Ledger) -> u64
@@ -53,7 +66,7 @@ pub fn Ledger.len(ledger: Ledger) -> u64
 Create an empty ledger with a distinct identity for stale-owner checks.
 
 ```text
-pub fn Ledger.new(config: Config = Config
+pub fn Ledger.new(config: Config = Config {}) -> Ledger fails { Error }
 ```
 
 ### Ledger.share
@@ -74,7 +87,7 @@ pub fn Ledger.sweep(ledger: Ledger, now: u64) -> u64 fails { Error }
 
 ### Reply.text
 
-Copy a UTF-8 response with a text/plain content type.
+Copy a UTF-8 response with `text/plain; charset=utf-8`. `finish` validates the reply before storing it.
 
 ```text
 pub fn Reply.text(status: u16, body: str) -> Reply
@@ -110,7 +123,18 @@ pub enum Decision {
 
 ### Error
 
-No errors contain a key, fingerprint or response payload.
+The errors omit keys, fingerprints, and response payloads.
+
+| Error                                              | Recovery                                                                                                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `InvalidConfig`                                    | Check the [limits](#limits) and use positive durations.                                                                                    |
+| `InvalidScope`, `InvalidKey`, `InvalidFingerprint` | Check input lengths and controls. Reject invalid values without truncating identifiers.                                                    |
+| `ClockReversed`                                    | Read the current monotonic timestamp and retry the ledger call.                                                                            |
+| `Full`                                             | Delay new work. Existing keys still replay or complete.                                                                                    |
+| `StaleReservation`                                 | Stop using the token. Check for expiry, prior completion, abandonment, or a different issuing ledger.                                      |
+| `SequenceExhausted`                                | Stop admitting new work. Replacing the ledger discards its history, so coordinate a restart after outstanding work and replay windows end. |
+| `InvalidStatus`                                    | Supply a status from 200 through 599. Leave the body empty for 204, 205, and 304.                                                          |
+| `InvalidContentType`, `BodyTooLarge`               | Correct the reply and retry `finish` while the original reservation remains valid.                                                         |
 
 ```text
 pub enum Error {

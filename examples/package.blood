@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+    deps: [
+        Dep { name: "idempotency", source: .Git { url: "https://github.com/mstuart/blood-idempotency.git", rev: "b0a9da5989bee8d04570a31588dd4eb0672ea6ed" }, caps: [] }
+    ]
+}

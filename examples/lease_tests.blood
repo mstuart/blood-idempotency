@@ -1,0 +1,13 @@
+namespace examples
+
+test "a late result cannot replace a new reservation" {
+    let ledger = idempotency.Ledger.new(lease: 10)?
+    defer ledger.close()
+    let assert .Reserved(first) = ledger.begin("shop-7", "key-1", "book=5", 1)?
+    let assert .Reserved(second) = ledger.begin("shop-7", "key-1", "book=5", 11)?
+    let late = idempotency.Reply.text(201, "old")
+    assert (try ledger.finish(first, late, 12)) is .Err(.StaleReservation)
+    let current = idempotency.Reply.text(201, "new")
+    ledger.finish(second, current, 13)?
+    assert ledger.begin("shop-7", "key-1", "book=5", 14)? == .Replay(current)
+}

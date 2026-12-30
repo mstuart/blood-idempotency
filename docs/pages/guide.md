@@ -1,8 +1,6 @@
 # Replay guide
 
-Reserve a key, finish a write and return the same response after a retry.
-
-Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+Start work only when `begin` returns `.Reserved`. Each other decision tells you how to handle a repeat request. Use the [starter project](start.md) to run an individual example or run `bash scripts/check-examples.sh` from the library root to test them together.
 
 ## Identify the operation
 
@@ -18,12 +16,12 @@ The ledger compares each string exactly. It keeps scope and key separate and tre
 
 ## Handle each decision
 
-| Decision           | What to do                                                                                                  |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `.Reserved(owner)` | Start the work. Keep the reservation until you finish or abandon the operation.                             |
-| `.Busy(remaining)` | An attempt is pending. Wait or return an appropriate retry response. The number is in caller-defined ticks. |
-| `.Conflict`        | Reject reuse of the same scoped key with a different fingerprint.                                           |
-| `.Replay(reply)`   | Return a copy of the saved reply without repeating the operation.                                           |
+| Decision           | What to do                                                                                                                          |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `.Reserved(owner)` | Start the work. Keep the reservation until you finish or abandon the operation.                                                     |
+| `.Busy(remaining)` | An attempt is pending. Delay the retry. The number gives the remaining lease in caller-defined ticks. The owner can finish earlier. |
+| `.Conflict`        | Reject reuse of the same scoped key with a different fingerprint.                                                                   |
+| `.Replay(reply)`   | Return a copy of the saved reply without repeating the operation.                                                                   |
 
 ```blood
 namespace examples
@@ -81,7 +79,27 @@ test "expire a saved reply ten ticks after completion" {
 }
 ```
 
-An expired operation can still be running when another caller gets a fresh reservation. Choose a lease longer than the longest permitted work and handle late completions. A reservation cannot change a newer entry, but it cannot stop external work already underway.
+## Handle a late completion
+
+Choose a lease longer than the longest permitted work. At the exact expiry tick, a second request can reserve the same key. The original token can no longer change the ledger.
+
+```blood
+namespace examples
+
+test "a late result cannot replace a new reservation" {
+    let ledger = idempotency.Ledger.new(lease: 10)?
+    defer ledger.close()
+    let assert .Reserved(first) = ledger.begin("shop-7", "key-1", "book=5", 1)?
+    let assert .Reserved(second) = ledger.begin("shop-7", "key-1", "book=5", 11)?
+    let late = idempotency.Reply.text(201, "old")
+    assert (try ledger.finish(first, late, 12)) is .Err(.StaleReservation)
+    let current = idempotency.Reply.text(201, "new")
+    ledger.finish(second, current, 13)?
+    assert ledger.begin("shop-7", "key-1", "book=5", 14)? == .Replay(current)
+}
+```
+
+The ledger cannot cancel external work. If a write completed after its lease expired, check the external result before deciding whether another attempt is safe.
 
 ## Release a canceled request
 
@@ -105,7 +123,7 @@ An expired, abandoned, completed, or foreign reservation fails with `StaleReserv
 
 ## Set bounds
 
-Pass a `Config` to `Ledger.new` to override the defaults.
+Pass a `Config` to `Ledger.new` to override the defaults. For example, if `now` counts milliseconds, set `lease: 30000` for a 30-second lease and `ttl: 3600000` for an hour of replay.
 
 | Setting          | Default | Allowed values                    |
 | ---------------- | ------- | --------------------------------- |
@@ -118,7 +136,7 @@ The configured entry count times the maximum body size cannot exceed 64 MiB. Thi
 
 Scope, key, fingerprint, and content type allow 128, 255, 512, and 256 UTF-8 bytes respectively. They must be nonempty, with no leading or trailing ASCII spaces or control characters. The content type check covers length and controls. Supply a valid media type.
 
-Final statuses must be 200 through 599. Statuses 204, 205, and 304 require an empty body. A rejected response leaves the original unexpired reservation pending. If the ledger is full, new requests fail with `Full`. Existing keys can still replay or complete. Live entries stay in place.
+Final statuses must be 200 through 599. Statuses 204, 205, and 304 require an empty body. A rejected response leaves the original unexpired reservation pending. Correct the reply and retry `finish` with the original token. Never repeat an external write solely because saving its response failed. If the ledger is full, new requests fail with `Full`. Existing keys can still replay or complete. Live entries stay in place.
 
 ## Understand the guarantees
 
