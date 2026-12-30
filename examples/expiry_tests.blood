@@ -1,0 +1,11 @@
+namespace examples
+
+test "expire a saved reply ten ticks after completion" {
+    let ledger = idempotency.Ledger.new(ttl: 10)?
+    defer ledger.close()
+    let assert .Reserved(owner) = ledger.begin("shop-7", "key-1", "book=5", 1)?
+    ledger.finish(owner, idempotency.Reply.text(201, "created"), 3)?
+    assert ledger.begin("shop-7", "key-1", "book=5", 12)? is .Replay(_)
+    assert ledger.sweep(13)? == 1u64
+    assert ledger.len() == 0u64
+}

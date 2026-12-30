@@ -1,0 +1,12 @@
+namespace examples
+
+test "recognize a request already in progress" {
+    let ledger = idempotency.Ledger.new(lease: 10)?
+    defer ledger.close()
+    let worker = ledger.share()
+    defer worker.close()
+    let assert .Reserved(owner) = ledger.begin("shop-7", "key-1", "book=5", 1)?
+    assert worker.begin("shop-7", "key-1", "book=5", 4)? == .Busy(7)
+    ledger.finish(owner, idempotency.Reply.text(201, "ok"), 6)?
+    assert worker.begin("shop-7", "key-1", "book=5", 7)? is .Replay(_)
+}

@@ -1,0 +1,14 @@
+namespace examples
+
+test "return the original result on a retry" {
+    let ledger = idempotency.Ledger.new()?
+    defer ledger.close()
+    let first = ledger.begin("shop-7", "order-42", "book=5", 100)?
+    let assert .Reserved(owner) = first
+    let reply = idempotency.Reply.text(201, "receipt-17")
+    ledger.finish(owner, reply, 102)?
+
+    let retry = ledger.begin("shop-7", "order-42", "book=5", 110)?
+    let assert .Replay(saved) = retry
+    assert saved == reply
+}

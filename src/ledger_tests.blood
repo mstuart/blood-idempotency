@@ -1,0 +1,161 @@
+namespace idempotency
+
+test "only one reservation can start work and retries do not extend the lease" {
+    let ledger = Ledger.new(lease: 10)?
+    defer ledger.close()
+    assert ledger.len() == 0
+    let assert .Reserved(first) = ledger.begin("scope", "key", "fp", 1)?
+    assert ledger.begin("scope", "key", "fp", 1)? == .Busy(10)
+    assert ledger.begin("scope", "key", "fp", 9)? == .Busy(2)
+    assert ledger.begin("scope", "key", "different", 10)? == .Conflict
+    assert ledger.len() == 1
+    let assert .Reserved(second) = ledger.begin("scope", "key", "fp", 11)?
+    assert first != second
+    assert (try ledger.finish(first, Reply.text(201, "old"), 11)) is .Err(.StaleReservation)
+    assert (try ledger.abandon(first, 11)) is .Err(.StaleReservation)
+    assert ledger.begin("scope", "key", "fp", 11)? == .Busy(10)
+    ledger.finish(second, Reply.text(201, "new"), 12)?
+    assert ledger.begin("scope", "key", "fp", 12)? == .Replay(Reply.text(201, "new"))
+}
+
+test "reply TTL starts at completion and never slides on read" {
+    let ledger = Ledger.new(lease: 8, ttl: 3)?
+    defer ledger.close()
+    let assert .Reserved(token) = ledger.begin("scope", "key", "fp", 2)?
+    ledger.finish(token, Reply.text(202, "ok"), 9)?
+    assert ledger.begin("scope", "key", "fp", 10)? is .Replay(_)
+    assert ledger.begin("scope", "key", "fp", 11)? is .Replay(_)
+    assert ledger.begin("scope", "key", "fp2", 11)? == .Conflict
+    assert (try ledger.abandon(token, 11)) is .Err(.StaleReservation)
+    assert (try ledger.finish(token, Reply.text(500, "changed"), 11)) is .Err(.StaleReservation)
+    assert ledger.begin("scope", "key", "fp", 11)? == .Replay(Reply.text(202, "ok"))
+    assert ledger.begin("scope", "key", "fp2", 12)? is .Reserved(_)
+}
+
+test "an abandoned owner cannot finish or remove the next lease even at identical ticks" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    let assert .Reserved(old) = ledger.begin("scope", "key", "op", 0)?
+    ledger.abandon(old, 0)?
+    assert ledger.len() == 0
+    let assert .Reserved(newer) = ledger.begin("scope", "key", "op", 0)?
+    assert (try ledger.abandon(old, 0)) is .Err(.StaleReservation)
+    assert (try ledger.finish(old, Reply.text(200, "old"), 0)) is .Err(.StaleReservation)
+    ledger.finish(newer, Reply.text(200, "new"), 0)?
+    assert ledger.begin("scope", "key", "op", 0)? == .Replay(Reply.text(200, "new"))
+}
+
+test "stale owners expire even without a competing begin" {
+    let ledger = Ledger.new(lease: 1)?
+    defer ledger.close()
+    let assert .Reserved(first) = ledger.begin("s", "a", "fp", 10)?
+    let assert .Reserved(second) = ledger.begin("s", "b", "fp", 10)?
+    assert (try ledger.finish(first, Reply.text(201, "late"), 11)) is .Err(.StaleReservation)
+    assert (try ledger.abandon(second, 11)) is .Err(.StaleReservation)
+    assert ledger.len() == 0
+}
+
+test "a foreign token cannot finish an identical reservation or advance another ledger clock" {
+    let a = Ledger.new()?
+    defer a.close()
+    let b = Ledger.new()?
+    defer b.close()
+    let assert .Reserved(one) = a.begin("s", "k", "op", 10)?
+    let assert .Reserved(two) = b.begin("s", "k", "op", 10)?
+    assert one != two
+    assert (try a.finish(two, Reply.text(200, "bad"), 99)) is .Err(.StaleReservation)
+    assert (try b.abandon(one, 99)) is .Err(.StaleReservation)
+    a.finish(one, Reply.text(201, "good"), 11)?
+    b.abandon(two, 11)?
+    assert a.len() == 1 && b.len() == 0
+}
+
+test "scopes and keys are separate case-sensitive identities" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    assert ledger.begin("team-a", "b/c", "write", 10)? is .Reserved(_)
+    assert ledger.begin("team-a/b", "c", "write", 10)? is .Reserved(_)
+    assert ledger.begin("Team-a", "b/c", "write", 10)? is .Reserved(_)
+    assert ledger.begin("team-a", "B/c", "write", 10)? is .Reserved(_)
+    assert ledger.begin("team-a", "b/c", "WRITE", 10)? == .Conflict
+    assert ledger.len() == 4
+}
+
+test "at capacity existing requests can finish or replay and live entries are never evicted" {
+    let ledger = Ledger.new(max_entries: 2, ttl: 2, lease: 10)?
+    defer ledger.close()
+    let assert .Reserved(first) = ledger.begin("s", "one", "op", 1)?
+    let assert .Reserved(second) = ledger.begin("s", "two", "op", 1)?
+    assert (try ledger.begin("s", "three", "op", 1)) is .Err(.Full)
+    ledger.finish(first, Reply.text(201, "ok"), 2)?
+    assert ledger.begin("s", "one", "op", 3)? is .Replay(_)
+    assert ledger.begin("s", "two", "op", 3)? == .Busy(8)
+    assert ledger.begin("s", "one", "other", 3)? == .Conflict
+    assert (try ledger.begin("t", "one", "op", 3)) is .Err(.Full)
+    assert ledger.begin("s", "three", "op", 4)? is .Reserved(_)
+    ledger.abandon(second, 4)?
+    assert ledger.len() == 1
+}
+
+test "the clock never moves backward across shared handles" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    let worker = ledger.share()
+    defer worker.close()
+    let assert .Reserved(owner) = ledger.begin("s", "k", "fp", 10)?
+    assert worker.begin("s", "k", "fp", 20)? == .Busy(20)
+    assert (try ledger.abandon(owner, 19)) is .Err(.ClockReversed)
+    assert (try worker.finish(owner, Reply.text(200, "no"), 18)) is .Err(.ClockReversed)
+    assert (try ledger.sweep(9)) is .Err(.ClockReversed)
+    assert (try worker.begin("s", "other", "fp", 11)) is .Err(.ClockReversed)
+    assert ledger.len() == 1 && worker.len() == 1
+    worker.finish(owner, Reply.text(200, "yes"), 20)?
+    assert ledger.begin("s", "k", "fp", 20)? == .Replay(Reply.text(200, "yes"))
+}
+
+test "closing a shared handle does not discard another handle's entries" {
+    let ledger = Ledger.new()?
+    let worker = ledger.share()
+    defer worker.close()
+    let result = try ledger.begin("s", "k", "op", 0)
+    ledger.close()
+    let assert .Ok(.Reserved(owner)) = result
+    worker.finish(owner, Reply { status: 204 }, 1)?
+    assert worker.begin("s", "k", "op", 1)? == .Replay(Reply { status: 204 })
+}
+
+test "maximum tick and duration do not overflow an expiration deadline" {
+    let ledger = Ledger.new(lease: std.u64.MAX, ttl: std.u64.MAX)?
+    defer ledger.close()
+    assert ledger.begin("s", "first", "op", 0)? is .Reserved(_)
+    let assert .Reserved(other) = ledger.begin("s", "second", "op", 1)?
+    assert ledger.begin("s", "first", "op", std.u64.MAX - 1)? == .Busy(1)
+    assert ledger.sweep(std.u64.MAX)? == 1
+    assert ledger.begin("s", "second", "op", std.u64.MAX)? == .Busy(1)
+    ledger.finish(other, Reply.text(200, "ok"), std.u64.MAX)?
+    assert ledger.begin("s", "second", "op", std.u64.MAX)? is .Replay(_)
+}
+
+priv fn worker_claim(ledger: Ledger) -> u64 {
+    match try ledger.begin("shop", "order", "fp", 0) {
+        .Ok(.Reserved(_)) => 1,
+        .Ok(.Busy(_)) => 2,
+        _ => 0,
+    }
+}
+
+test "concurrent workers admit one owner for the same request" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pair = scope {
+            let first: std.tasks.Task<u64, std.tasks.NoError> = fork { worker_claim(ledger) }
+            let second: std.tasks.Task<u64, std.tasks.NoError> = fork { worker_claim(ledger) }
+            let a = std.tasks.Task.join<u64, std.tasks.NoError>(move first).ok() ?? 0u64
+            let b = std.tasks.Task.join<u64, std.tasks.NoError>(move second).ok() ?? 0u64
+            (a, b)
+        }
+        assert pair == (1u64, 2u64) || pair == (2u64, 1u64)
+    }
+    assert ledger.len() == 1
+}

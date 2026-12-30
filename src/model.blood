@@ -1,0 +1,109 @@
+/// In-process request deduplication using caller-supplied time and request identity.
+namespace idempotency
+
+pub const MAX_ENTRIES: u64 = 4096
+pub const MAX_BODY_BYTES: u64 = 1048576
+pub const MAX_TOTAL_BODY_BYTES: u64 = 67108864
+pub const MAX_SCOPE_BYTES: u64 = 128
+pub const MAX_KEY_BYTES: u64 = 255
+pub const MAX_FINGERPRINT_BYTES: u64 = 512
+pub const MAX_CONTENT_TYPE_BYTES: u64 = 256
+
+/// Time values are in caller-defined ticks. Both durations must be positive.
+/// The body budget reserves room for every entry to complete at maximum size.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub max_entries: u64 = 256,
+    pub lease: u64 = 30,
+    pub ttl: u64 = 3600,
+    pub max_body_bytes: u64 = 65536,
+}
+
+/// No errors contain a key, fingerprint or response payload.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidConfig,
+    InvalidScope,
+    InvalidKey,
+    InvalidFingerprint,
+    ClockReversed,
+    Full,
+    StaleReservation,
+    SequenceExhausted,
+    InvalidStatus,
+    InvalidContentType,
+    BodyTooLarge,
+}
+
+/// An opaque admission token. Only the issuing ledger can use it, and only
+/// until the original pending lease expires, completes or is abandoned.
+@derive(Copy, Eq)
+pub struct Reservation {
+    priv issuer: u64,
+    priv sequence: u64,
+}
+
+/// A replayable final response. Store only data safe to disclose to another
+/// authorized request in the same scope. Body bytes may contain zeros.
+@derive(Eq)
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8> = [],
+    pub content_type: Option<str> = .None,
+}
+
+/// Copy a UTF-8 response with a text/plain content type.
+pub fn Reply.text(status: u16, body: str) -> Reply {
+    Reply {
+        status,
+        body: std.bytes.of_str(body),
+        content_type: .Some("text/plain; charset=utf-8"),
+    }
+}
+
+/// Only Reserved permits starting new work. Busy reports remaining lease
+/// ticks. Replay contains an independent copy of the completed reply.
+@derive(Eq)
+pub enum Decision {
+    Reserved(Reservation),
+    Busy(u64),
+    Conflict,
+    Replay(Reply),
+}
+
+priv fn validate_config(config: Config) fails { Error } {
+    if config.max_entries == 0 || config.max_entries > MAX_ENTRIES ||
+        config.lease == 0 || config.ttl == 0 || config.max_body_bytes > MAX_BODY_BYTES ||
+        config.max_body_bytes > MAX_TOTAL_BODY_BYTES / config.max_entries {
+        fail .InvalidConfig
+    }
+}
+
+// Keep each input distinct and exact. Never trim, lowercase or concatenate
+// identifiers. Disallow empty strings, leading/trailing spaces and controls.
+priv fn valid_text(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len() > limit || value.starts_with(" ") || value.ends_with(" ") {
+        return false
+    }
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn validate_identity(scope: str, key: str, fingerprint: str) fails { Error } {
+    if !valid_text(scope, MAX_SCOPE_BYTES) { fail .InvalidScope }
+    if !valid_text(key, MAX_KEY_BYTES) { fail .InvalidKey }
+    if !valid_text(fingerprint, MAX_FINGERPRINT_BYTES) { fail .InvalidFingerprint }
+}
+
+priv fn validate_reply(reply: Reply, max_body_bytes: u64) fails { Error } {
+    if reply.status < 200 || reply.status > 599 { fail .InvalidStatus }
+    if reply.body.len() > max_body_bytes { fail .BodyTooLarge }
+    if !reply.body.is_empty() && (reply.status == 204 || reply.status == 205 || reply.status == 304) {
+        fail .InvalidStatus
+    }
+    if reply.content_type is .Some(value) && !valid_text(value, MAX_CONTENT_TYPE_BYTES) {
+        fail .InvalidContentType
+    }
+}

@@ -1,0 +1,131 @@
+namespace idempotency
+
+priv struct Entry {
+    priv scope: str,
+    priv key: str,
+    priv fingerprint: str,
+    priv sequence: u64,
+    priv since: u64,
+    priv reply: Option<Reply> = .None,
+}
+
+priv struct State {
+    priv config: Config,
+    priv issuer: u64,
+    priv sequence: u64 = 0,
+    priv clock: u64 = 0,
+    priv entries: Vec<Entry> = [],
+}
+
+/// Bounded, in-memory ledger. Call share() to give another worker a handle.
+/// Individual calls hold a mutex. Application work runs outside that mutex.
+pub struct Ledger {
+    priv store: std.sync.Shared<std.sync.Mutex<State>>,
+}
+
+/// Create an empty ledger with a distinct identity for stale-owner checks.
+pub fn Ledger.new(config: Config = Config {}) -> Ledger fails { Error } {
+    validate_config(config)?
+    let state = State { config, issuer: std.sync.next_unique_id() }
+    Ledger { store: std.sync.Shared.new_mutex<State>(move state) }
+}
+
+/// Number of entries at the latest observed time. Use sweep to advance time
+/// when no requests are arriving.
+pub fn Ledger.len(ledger: Ledger) -> u64 {
+    std.sync.Shared.with_mutex<State, u64>(ledger.store) { mut state => state.entries.len() }
+}
+
+priv fn advance(mut state: State, now: u64) -> u64 fails { Error } {
+    if now < state.clock { fail .ClockReversed }
+    if now == state.clock { return 0 }
+    state.clock = now
+    let before = state.entries.len()
+    let config = state.config
+    // Compare elapsed ticks rather than constructing a deadline that could
+    // overflow. Every since value was established at or before state.clock.
+    state.entries.retain { entry =>
+        let lifetime = if entry.reply.is_some() { config.ttl } else { config.lease }
+        now - entry.since < lifetime
+    }
+    before - state.entries.len()
+}
+
+/// Remove all expired leases and saved replies. Return the number removed.
+pub fn Ledger.sweep(ledger: Ledger, now: u64) -> u64 fails { Error } {
+    std.sync.Shared.with_mutex<State, u64>(ledger.store) { mut state => advance(mut state, now)? }
+}
+
+priv fn decide(
+    mut state: State, scope: str, key: str, fingerprint: str, now: u64,
+) -> Decision fails { Error } {
+    let _ = advance(mut state, now)?
+    for entry in state.entries {
+        if entry.scope != scope || entry.key != key { continue }
+        if entry.fingerprint != fingerprint { return .Conflict }
+        if entry.reply is .Some(stored) { return .Replay(stored.clone()) }
+        return .Busy(state.config.lease - (now - entry.since))
+    }
+    if state.entries.len() >= state.config.max_entries { fail .Full }
+    if state.sequence == std.u64.MAX { fail .SequenceExhausted }
+    state.sequence += 1
+    state.entries.push(Entry {
+        scope: scope.clone(),
+        key: key.clone(),
+        fingerprint: fingerprint.clone(),
+        since: now,
+        sequence: state.sequence,
+    })
+    .Reserved(Reservation { issuer: state.issuer, sequence: state.sequence })
+}
+
+/// Atomically inspect or reserve (scope, key). Supply a fingerprint of the
+/// logical operation. Repeated lookups never refresh a lease or a reply TTL.
+pub fn Ledger.begin(
+    ledger: Ledger, scope: str, key: str, fingerprint: str, now: u64,
+) -> Decision fails { Error } {
+    validate_identity(scope, key, fingerprint)?
+    std.sync.Shared.with_mutex<State, Decision>(ledger.store) { mut state =>
+        decide(mut state, scope, key, fingerprint, now)?
+    }
+}
+
+priv fn owner(mut state: State, token: Reservation, now: u64) -> u64 fails { Error } {
+    if token.issuer != state.issuer { fail .StaleReservation }
+    let _ = advance(mut state, now)?
+    for i in 0u64..state.entries.len() {
+        if state.entries[i].sequence == token.sequence && state.entries[i].reply.is_none() { return i }
+    }
+    fail .StaleReservation
+}
+
+/// Record a copy of a completed response. Expiration starts at finish time.
+/// A rejected response leaves the original lease available until it expires.
+pub fn Ledger.finish(ledger: Ledger, token: Reservation, reply: Reply, now: u64) fails { Error } {
+    std.sync.Shared.with_mutex<State, ()>(ledger.store) { mut state =>
+        let i = owner(mut state, token, now)?
+        validate_reply(reply, state.config.max_body_bytes)?
+        state.entries[i].reply = .Some(reply.clone())
+        state.entries[i].since = now
+    }
+}
+
+/// Release a pending reservation immediately. Use only when the application
+/// knows that retrying the operation is safe.
+pub fn Ledger.abandon(ledger: Ledger, token: Reservation, now: u64) fails { Error } {
+    std.sync.Shared.with_mutex<State, ()>(ledger.store) { mut state =>
+        let i = owner(mut state, token, now)?
+        try { let _ = state.entries.swap_remove(i)? } catch { _ => fail Error.StaleReservation }
+    }
+}
+
+/// Create another handle to the same synchronized state.
+pub fn Ledger.share(ledger: Ledger) -> Ledger {
+    Ledger { store: ledger.store.share() }
+}
+
+/// Release one handle. The last release discards all in-memory entries.
+pub fn Ledger.close(move ledger: Ledger) {
+    let Ledger { store } = move ledger
+    std.sync.Shared.release_mutex<State>(move store)
+}

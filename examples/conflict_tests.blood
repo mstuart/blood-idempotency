@@ -1,0 +1,10 @@
+namespace examples
+
+test "reject key reuse for a different request" {
+    let ledger = idempotency.Ledger.new()?
+    defer ledger.close()
+    let assert .Reserved(owner) = ledger.begin("shop-7", "key-1", "book=5", 1)?
+    ledger.finish(owner, idempotency.Reply.text(201, "created"), 2)?
+    assert ledger.begin("shop-7", "key-1", "book=9", 3)? == .Conflict
+    assert ledger.begin("shop-8", "key-1", "book=9", 3)? is .Reserved(_)
+}

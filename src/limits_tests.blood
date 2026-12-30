@@ -1,0 +1,136 @@
+namespace idempotency
+
+// Consume the handle even if an invalid configuration unexpectedly succeeds.
+priv fn refused(config: Config) -> bool {
+    match try Ledger.new(config) {
+        .Err(.InvalidConfig) => true,
+        .Err(_) => false,
+        .Ok(ledger) => {
+            ledger.close()
+            false
+        },
+    }
+}
+
+test "configuration bounds include total reserved response space" {
+    assert refused(max_entries: 0)
+    assert refused(max_entries: MAX_ENTRIES + 1)
+    assert refused(lease: 0)
+    assert refused(ttl: 0)
+    assert refused(max_entries: 1, max_body_bytes: MAX_BODY_BYTES + 1)
+    assert refused(max_entries: 65, max_body_bytes: MAX_BODY_BYTES)
+    let ledger = Ledger.new(max_entries: 64, max_body_bytes: MAX_BODY_BYTES)?
+    defer ledger.close()
+    assert ledger.len() == 0
+    let largest = Ledger.new(max_entries: MAX_ENTRIES, max_body_bytes: 0)?
+    defer largest.close()
+    assert largest.len() == 0
+}
+
+test "identity limits count UTF-8 bytes and invalid input cannot advance time" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    let scope = std.text.repeat("é", MAX_SCOPE_BYTES / 2)
+    let key = std.text.repeat("k", MAX_KEY_BYTES)
+    let fp = std.text.repeat("f", MAX_FINGERPRINT_BYTES)
+    assert ledger.begin(scope, key, fp, 1)? is .Reserved(_)
+    assert (try ledger.begin("$scope!", key, fp, 99)) is .Err(.InvalidScope)
+    assert (try ledger.begin(scope, "$key!", fp, 99)) is .Err(.InvalidKey)
+    assert (try ledger.begin(scope, key, "$fp!", 99)) is .Err(.InvalidFingerprint)
+    for bad in ["", " ", " a", "a ", "k\tv", "line\nbreak", "k\r", "\u{7f}", "a\u{9f}"] {
+        assert (try ledger.begin(bad, key, fp, 99)) is .Err(.InvalidScope)
+        assert (try ledger.begin(scope, bad, fp, 99)) is .Err(.InvalidKey)
+        assert (try ledger.begin(scope, key, bad, 99)) is .Err(.InvalidFingerprint)
+    }
+    assert ledger.begin(scope, key, fp, 2)? == .Busy(29)
+    assert ledger.len() == 1
+}
+
+test "byte budget rejects excess without consuming the pending reservation" {
+    let ledger = Ledger.new(max_body_bytes: 4)?
+    defer ledger.close()
+    let assert .Reserved(owner) = ledger.begin("scope", "k", "fp", 0)?
+    assert (try ledger.finish(owner, Reply.text(200, "ééx"), 1)) is .Err(.BodyTooLarge)
+    assert ledger.begin("scope", "k", "fp", 2)? == .Busy(28)
+    ledger.finish(owner, Reply.text(200, "éé"), 3)?
+    assert ledger.begin("scope", "k", "fp", 4)? == .Replay(Reply.text(200, "éé"))
+}
+
+test "a zero byte budget only permits empty bodies" {
+    let ledger = Ledger.new(max_body_bytes: 0)?
+    defer ledger.close()
+    let assert .Reserved(owner) = ledger.begin("scope", "k", "fp", 0)?
+    assert (try ledger.finish(owner, Reply.text(200, "x"), 2)) is .Err(.BodyTooLarge)
+    ledger.finish(owner, Reply { status: 204 }, 3)?
+    assert ledger.begin("scope", "k", "fp", 4)? == .Replay(Reply { status: 204 })
+}
+
+test "status and content type validation occurs before a reply is stored" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    let assert .Reserved(owner) = ledger.begin("s", "k", "fp", 1)?
+    for status in [0u16, 100, 199, 204, 205, 304, 600, 65535] {
+        assert (try ledger.finish(owner, Reply.text(status, "body"), 1)) is .Err(.InvalidStatus)
+    }
+    for value in ["", " text/plain", "a\nb", "a\r\nb", "a\u{7f}", "a\tb"] {
+        let invalid = Reply { status: 200, content_type: .Some(value.clone()) }
+        assert (try ledger.finish(owner, invalid, 1)) is .Err(.InvalidContentType)
+    }
+    let tag = std.text.repeat("a", MAX_CONTENT_TYPE_BYTES)
+    let long = Reply { status: 200, content_type: .Some("$tag!") }
+    assert (try ledger.finish(owner, long, 1)) is .Err(.InvalidContentType)
+    let final_reply = Reply { status: 599, content_type: .Some(tag) }
+    ledger.finish(owner, final_reply, 1)?
+    assert ledger.begin("s", "k", "fp", 1)? == .Replay(final_reply)
+}
+
+test "stored bytes and metadata remain independent of caller mutations" {
+    let ledger = Ledger.new()?
+    defer ledger.close()
+    let assert .Reserved(owner) = ledger.begin("s", "k", "fp", 1)?
+    let original = Reply { status: 201, body: [0, 255, 10], content_type: .Some("application/octet-stream") }
+    ledger.finish(owner, original, 2)?
+    original.body[0] = 77
+    original.content_type = .None
+    let assert .Replay(copy) = ledger.begin("s", "k", "fp", 2)?
+    assert copy.body[0] == 0 && copy.body[1] == 255
+    assert copy.content_type == .Some("application/octet-stream")
+    copy.body.clear()
+    copy.status = 500
+    let assert .Replay(again) = ledger.begin("s", "k", "fp", 3)?
+    assert again.body.len() == 3 && again.status == 201
+    assert again.content_type == .Some("application/octet-stream")
+}
+
+test "sweeping mixed entries preserves surviving leases across compaction" {
+    let ledger = Ledger.new(max_entries: 4, lease: 8, ttl: 2)?
+    defer ledger.close()
+    let assert .Reserved(first) = ledger.begin("s", "a", "fp", 1)?
+    let assert .Reserved(second) = ledger.begin("s", "b", "fp", 2)?
+    let assert .Reserved(third) = ledger.begin("s", "c", "fp", 3)?
+    let assert .Reserved(fourth) = ledger.begin("s", "d", "fp", 4)?
+    ledger.finish(first, Reply.text(201, "one"), 4)?
+    ledger.finish(third, Reply.text(201, "three"), 5)?
+    assert ledger.sweep(7)? == 2
+    assert ledger.len() == 2
+    assert ledger.sweep(7)? == 0
+    ledger.abandon(second, 7)?
+    ledger.finish(fourth, Reply.text(202, "four"), 8)?
+    assert ledger.begin("s", "d", "fp", 9)? == .Replay(Reply.text(202, "four"))
+    assert ledger.sweep(10)? == 1
+    assert ledger.len() == 0
+}
+
+test "churn cannot let an old owner capture a reused slot" {
+    let ledger = Ledger.new(max_entries: 1, ttl: 1, lease: 1)?
+    defer ledger.close()
+    let assert .Reserved(old) = ledger.begin("s", "k", "fp", 0)?
+    for now in 1u64..=200u64 {
+        let assert .Reserved(next) = ledger.begin("s", "k", "fp", now)?
+        assert (try ledger.finish(old, Reply.text(200, "stale"), now)) is .Err(.StaleReservation)
+        assert (try ledger.abandon(old, now)) is .Err(.StaleReservation)
+        if now % 2 == 0 { ledger.finish(next, Reply.text(200, "current"), now)? }
+        assert ledger.len() == 1
+    }
+    assert ledger.sweep(201)? == 1
+}

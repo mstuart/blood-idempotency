@@ -1,0 +1,12 @@
+<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+  <title>Blood Idempotency</title>
+  <rect fill="#126052" height="32" rx="8" width="32" />
+  <path
+    d="M6 14a10 10 0 1 1 2 9M6 6v8h8m-2 3 4 4 6-8"
+    fill="none"
+    stroke="#fff"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    stroke-width="2"
+  />
+</svg>

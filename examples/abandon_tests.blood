@@ -1,0 +1,11 @@
+namespace examples
+
+test "release an operation canceled before work started" {
+    let ledger = idempotency.Ledger.new()?
+    defer ledger.close()
+    let assert .Reserved(first) = ledger.begin("shop-7", "key-1", "book=5", 1)?
+    ledger.abandon(first, 2)?
+    let assert .Reserved(second) = ledger.begin("shop-7", "key-1", "book=5", 3)?
+    assert (try ledger.abandon(first, 3)) is .Err(.StaleReservation)
+    ledger.finish(second, idempotency.Reply.text(201, "ok"), 4)?
+}
