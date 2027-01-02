@@ -36,7 +36,7 @@ pub enum Error {
 }
 
 /// An opaque admission token. Only the issuing ledger can use it, and only
-/// until the original pending lease expires, completes or is abandoned.
+/// until the current pending lease expires, completes or is abandoned.
 @derive(Copy, Eq)
 pub struct Reservation {
     priv issuer: u64,
@@ -71,7 +71,8 @@ pub enum Decision {
     Replay(Reply),
 }
 
-priv fn validate_config(config: Config) fails { Error } {
+/// Check the time and memory limits before allocating a ledger.
+pub fn Config.validate(config: Config) fails { Error } {
     if config.max_entries == 0 || config.max_entries > MAX_ENTRIES ||
         config.lease == 0 || config.ttl == 0 || config.max_body_bytes > MAX_BODY_BYTES ||
         config.max_body_bytes > MAX_TOTAL_BODY_BYTES / config.max_entries {
@@ -91,7 +92,8 @@ priv fn valid_text(value: str, limit: u64) -> bool {
     true
 }
 
-priv fn validate_identity(scope: str, key: str, fingerprint: str) fails { Error } {
+/// Check a request identity before taking the ledger lock.
+pub fn validate_identity(scope: str, key: str, fingerprint: str) fails { Error } {
     if !valid_text(scope, MAX_SCOPE_BYTES) { fail .InvalidScope }
     if !valid_text(key, MAX_KEY_BYTES) { fail .InvalidKey }
     if !valid_text(fingerprint, MAX_FINGERPRINT_BYTES) { fail .InvalidFingerprint }
@@ -106,4 +108,30 @@ priv fn validate_reply(reply: Reply, max_body_bytes: u64) fails { Error } {
     if reply.content_type is .Some(value) && !valid_text(value, MAX_CONTENT_TYPE_BYTES) {
         fail .InvalidContentType
     }
+}
+
+/// Check response eligibility without consuming a lease or advancing time.
+pub fn Config.check_reply(config: Config, reply: Reply) fails { Error } {
+    config.validate()?
+    validate_reply(reply, config.max_body_bytes)?
+}
+
+/// Snapshot at the last observed tick. No identifiers or payloads are copied.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub clock: u64,
+    pub pending: u64 = 0,
+    pub completed: u64 = 0,
+    pub body_bytes: u64 = 0,
+    pub available: u64,
+    pub next_expiry_in: Option<u64> = .None,
+}
+
+/// Remaining ticks for a matching lease or saved reply.
+@derive(Copy, Eq, Show)
+pub enum Lookup {
+    Missing,
+    Conflict,
+    Pending(u64),
+    Completed(u64),
 }

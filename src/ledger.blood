@@ -25,7 +25,7 @@ pub struct Ledger {
 
 /// Create an empty ledger with a distinct identity for stale-owner checks.
 pub fn Ledger.new(config: Config = Config {}) -> Ledger fails { Error } {
-    validate_config(config)?
+    config.validate()?
     let state = State { config, issuer: std.sync.next_unique_id() }
     Ledger { store: std.sync.Shared.new_mutex<State>(move state) }
 }
@@ -128,4 +128,65 @@ pub fn Ledger.share(ledger: Ledger) -> Ledger {
 pub fn Ledger.close(move ledger: Ledger) {
     let Ledger { store } = move ledger
     std.sync.Shared.release_mutex<State>(move store)
+}
+
+/// Inspect a key at the latest ledger time without reserving or copying a reply.
+pub fn Ledger.lookup(
+    ledger: Ledger, scope: str, key: str, fingerprint: str,
+) -> Lookup fails { Error } {
+    validate_identity(scope, key, fingerprint)?
+    std.sync.Shared.with_mutex<State, Lookup>(ledger.store) { mut state =>
+        lookup_entry(state, scope, key, fingerprint)
+    }
+}
+
+priv fn lookup_entry(state: State, scope: str, key: str, fingerprint: str) -> Lookup {
+    for entry in state.entries {
+        if entry.scope != scope || entry.key != key { continue }
+        if entry.fingerprint != fingerprint { return .Conflict }
+        let age = state.clock - entry.since
+        if entry.reply.is_some() { return .Completed(state.config.ttl - age) }
+        return .Pending(state.config.lease - age)
+    }
+    .Missing
+}
+
+/// Check the owner's lease against a fresh tick, expiring stale entries.
+pub fn Ledger.remaining(ledger: Ledger, token: Reservation, now: u64) -> u64 fails { Error } {
+    std.sync.Shared.with_mutex<State, u64>(ledger.store) { mut state =>
+        let i = owner(mut state, token, now)?
+        state.config.lease - (now - state.entries[i].since)
+    }
+}
+
+/// Restart an active lease from now. An expired owner cannot reclaim a slot.
+pub fn Ledger.renew(ledger: Ledger, token: Reservation, now: u64) fails { Error } {
+    std.sync.Shared.with_mutex<State, ()>(ledger.store) { mut state =>
+        let i = owner(mut state, token, now)?
+        state.entries[i].since = now
+    }
+}
+
+/// Measure occupancy, stored bytes and the next sweep delay under one lock.
+pub fn Ledger.stats(ledger: Ledger) -> Stats {
+    std.sync.Shared.with_mutex<State, Stats>(ledger.store) { mut state =>
+        let result = Stats {
+            clock: state.clock,
+            available: state.config.max_entries - state.entries.len(),
+        }
+        for entry in state.entries {
+            let lifetime = state.config.lease
+            if entry.reply is .Some(reply) {
+                result.completed += 1
+                result.body_bytes += reply.body.len()
+                lifetime = state.config.ttl
+            } else {
+                result.pending += 1
+            }
+            let ticks = lifetime - (state.clock - entry.since)
+            if result.next_expiry_in is .Some(best) && best <= ticks { continue }
+            result.next_expiry_in = .Some(ticks)
+        }
+        result
+    }
 }
