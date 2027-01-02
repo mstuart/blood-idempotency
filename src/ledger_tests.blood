@@ -159,3 +159,65 @@ test "concurrent workers admit one owner for the same request" {
     }
     assert ledger.len() == 1
 }
+
+test "preflight checks enforce the same byte and status limits as admission" {
+    let config = Config { max_body_bytes: 2 }
+    config.validate()?
+    config.check_reply(Reply.text(200, "é"))?
+    assert (try config.check_reply(Reply.text(200, "é!"))) is .Err(.BodyTooLarge)
+    assert (try config.check_reply(Reply.text(204, "x"))) is .Err(.InvalidStatus)
+    let invalid = Config { lease: 0 }
+    assert (try invalid.check_reply(Reply.text(200, ""))) is .Err(.InvalidConfig)
+    assert (try validate_identity("s", "k", "")) is .Err(.InvalidFingerprint)
+}
+
+test "lookup observes a full ledger without reserving or refreshing entries" {
+    let ledger = Ledger.new(max_entries: 1, lease: 5, ttl: 3)?
+    defer ledger.close()
+    assert ledger.lookup("s", "k", "fp")? == .Missing
+    let assert .Reserved(token) = ledger.begin("s", "k", "fp", 2)?
+    assert ledger.lookup("s", "k", "fp")? == .Pending(5)
+    assert ledger.lookup("s", "k", "other")? == .Conflict
+    assert ledger.lookup("other", "k", "fp")? == .Missing
+    ledger.finish(token, Reply.text(200, "ok"), 4)?
+    assert ledger.sweep(6)? == 0
+    assert ledger.lookup("s", "k", "fp")? == .Completed(1)
+    assert ledger.lookup("s", "k", "other")? == .Conflict
+    assert ledger.sweep(7)? == 1
+    assert ledger.lookup("s", "k", "fp")? == .Missing
+}
+
+test "renewal is visible to shared handles and cannot revive a stale owner" {
+    let ledger = Ledger.new(lease: 3)?
+    defer ledger.close()
+    let peer = ledger.share()
+    defer peer.close()
+    let assert .Reserved(token) = ledger.begin("s", "k", "a", 1)?
+    assert peer.remaining(token, 3)? == 1
+    ledger.renew(token, 3)?
+    assert peer.begin("s", "k", "a", 4)? == .Busy(2)
+    assert (try peer.renew(token, 3)) is .Err(.ClockReversed)
+    assert (try ledger.renew(token, 6)) is .Err(.StaleReservation)
+    let assert .Reserved(next) = peer.begin("s", "k", "b", 6)?
+    assert (try ledger.remaining(token, 6)) is .Err(.StaleReservation)
+    peer.finish(next, Reply.text(200, "ok"), 6)?
+    assert (try ledger.renew(next, 6)) is .Err(.StaleReservation)
+}
+
+test "mixed snapshots track capacity and expiry delays near the maximum tick" {
+    let ledger = Ledger.new(max_entries: 2, lease: 10, ttl: 2)?
+    defer ledger.close()
+    assert ledger.stats().next_expiry_in.is_none()
+    let now = std.u64.MAX - 2
+    let assert .Reserved(first) = ledger.begin("s", "k", "a", now)?
+    let assert .Reserved(second) = ledger.begin("s", "j", "b", now)?
+    ledger.finish(second, Reply.text(200, "é"), now)?
+    let snapshot = ledger.stats()
+    assert snapshot.clock == now && snapshot.available == 0
+    assert snapshot.completed == 1 && snapshot.pending == 1
+    assert snapshot.body_bytes == 2 && snapshot.next_expiry_in == .Some(2)
+    assert ledger.remaining(first, std.u64.MAX)? == 8
+    let after = ledger.stats()
+    assert after.available == 1 && after.body_bytes == 0
+    assert after.next_expiry_in == .Some(8)
+}

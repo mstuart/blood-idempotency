@@ -17,6 +17,22 @@ Each string must be nonempty and free of control characters and leading or trail
 
 ## Functions and methods
 
+### Preflight checks
+
+Call `config.validate()?` before allocation, `validate_identity(scope, key, fingerprint)?` before admission, or `config.check_reply(reply)?` before attempting completion. The last call checks the configuration first. These checks never touch ledger state. Only a successful `finish` records the reply.
+
+### Ledger.lookup
+
+`ledger.lookup(scope, key, fingerprint)?` validates the identity and returns a `Lookup` at the last observed tick. Results are `.Missing`, `.Conflict`, `.Pending(remaining)` or `.Completed(remaining)`. No payload is copied. A missing key can still face capacity limits or concurrent admission. Always use `begin` to obtain permission to start work.
+
+### Ledger.stats
+
+`ledger.stats()` returns a consistent snapshot of `clock`, `pending`, `completed`, `available` slots and stored `body_bytes`. Schedule cleanup using `next_expiry_in`, a delay in ticks or `.None` for an empty ledger. Both snapshot methods use the ledger clock. Call `sweep(now)?` first to expire idle entries.
+
+### Ledger.remaining and Ledger.renew
+
+`ledger.remaining(token, now)?` checks ownership and returns remaining lease ticks. Use `ledger.renew(token, now)?` to restart a live lease for its full duration. Both calls advance time like `finish`. At the exact expiry tick the token is already stale. Bound renewals in the application so abandoned work cannot block retries indefinitely.
+
 ### Ledger.abandon
 
 Release a pending reservation immediately. Use only when the application knows that retrying the operation is safe.
@@ -29,7 +45,7 @@ pub fn Ledger.abandon(ledger: Ledger, token: Reservation, now: u64) fails { Erro
 
 Atomically inspect or reserve `(scope, key)`. A different fingerprint returns `.Conflict` for both pending and completed entries. Repeated lookups never refresh a lease or a reply lifetime.
 
-Use a single nondecreasing clock for `begin`, `finish`, `abandon`, and `sweep` across all handles. The caller supplies `now` in the same units as `lease` and `ttl`.
+Use a single nondecreasing clock for `begin`, `finish`, `abandon`, `renew`, `remaining`, and `sweep` across all handles. The caller supplies `now` in the same units as `lease` and `ttl`.
 
 ```text
 pub fn Ledger.begin(
@@ -174,7 +190,7 @@ pub struct Reply {
 
 ### Reservation
 
-An opaque admission token. Only the issuing ledger can use it, and only until the original pending lease expires, completes or is abandoned.
+An opaque admission token. Only the issuing ledger can use it, and only until the current pending lease expires, completes or is abandoned.
 
 ```text
 pub struct Reservation  // opaque
